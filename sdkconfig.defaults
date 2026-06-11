@@ -1,0 +1,6 @@
+# WiFi stability (Espressif FAQ: disable AMPDU for phone compatibility)
+CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=n
+CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=n
+
+# mDNS for http://electr.local on home WiFi
+CONFIG_MDNS_MAX_SERVICES=1

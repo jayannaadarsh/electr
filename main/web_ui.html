@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>ElectrCar</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0;-webkit-tap-highlight-color:transparent}
+html,body{height:100%;overflow:hidden;touch-action:manipulation;background:#111;color:#eee;font-family:system-ui,sans-serif}
+#app{display:flex;flex-direction:column;height:100%;padding:12px;gap:10px}
+header{display:flex;justify-content:space-between;align-items:center}
+h1{font-size:1.1rem;font-weight:600}
+#status{font-size:.8rem;color:#8f8}
+#status.err{color:#f66}
+.pad{flex:1;display:grid;grid-template-columns:1fr 1fr 1fr;grid-template-rows:auto auto auto auto;gap:10px;align-content:center;max-width:420px;margin:0 auto;width:100%}
+.btn{font-size:.95rem;padding:20px 6px;border:none;border-radius:12px;font-weight:600;color:#fff;user-select:none}
+.btn:active,.btn.pressed{filter:brightness(1.15);transform:scale(.98)}
+.drive{background:#2563eb}
+.steer{background:#0d9488}
+.drift{background:#7c3aed;font-size:1rem}
+.col-left{grid-column:1}
+.col-mid{grid-column:2}
+.col-right{grid-column:3}
+.slider-row{display:flex;align-items:center;gap:8px;font-size:.82rem;grid-column:1/-1}
+.slider-row label{min-width:4.2rem}
+input[type=range]{flex:1}
+.hint{grid-column:1/-1;font-size:.75rem;color:#888;text-align:center}
+</style>
+</head>
+<body>
+<div id="app">
+<header>
+  <h1>ElectrCar</h1>
+  <span id="status">Connecting…</span>
+</header>
+<div class="pad">
+  <button class="btn steer col-left" id="left">◀ Left</button>
+  <button class="btn drive col-mid" id="fwd">▲ Forward</button>
+  <button class="btn steer col-right" id="right">Right ▶</button>
+  <button class="btn drift col-left" id="driftLeft">↙ Drift Left</button>
+  <button class="btn drive col-mid" id="back">▼ Back</button>
+  <button class="btn drift col-right" id="driftRight">Drift Right ↘</button>
+  <p class="hint">Release buttons to stop · Drift = forward + turn</p>
+  <div class="slider-row">
+    <label for="maxDuty">Drive</label>
+    <input id="maxDuty" type="range" min="10" max="100" value="60">
+    <span id="maxDutyVal">60%</span>
+  </div>
+  <div class="slider-row">
+    <label for="maxSteer">Steer</label>
+    <input id="maxSteer" type="range" min="10" max="100" value="100">
+    <span id="maxSteerVal">100%</span>
+  </div>
+</div>
+</div>
+<script>
+const statusEl = document.getElementById('status');
+const maxDuty = document.getElementById('maxDuty');
+const maxDutyVal = document.getElementById('maxDutyVal');
+const maxSteer = document.getElementById('maxSteer');
+const maxSteerVal = document.getElementById('maxSteerVal');
+
+const HOLD_KEEPALIVE_MS = 2000;
+
+let drive = 0;
+let steer = 0;
+let maxDutyPct = 60;
+let maxSteerPct = 100;
+let holdTimer = null;
+let lastSent = '';
+let lastSendAt = 0;
+let inflight = false;
+let queued = false;
+
+const held = {
+  fwd: false, back: false, left: false, right: false,
+  driftLeft: false, driftRight: false
+};
+
+function setStatus(text, ok) {
+  statusEl.textContent = text;
+  statusEl.className = ok ? '' : 'err';
+}
+
+function anyHeld() {
+  return held.fwd || held.back || held.left || held.right ||
+         held.driftLeft || held.driftRight;
+}
+
+function computeCommand() {
+  let d = 0;
+  let s = 0;
+
+  if (held.driftLeft) {
+    d = 100;
+    s = -1;
+  } else if (held.driftRight) {
+    d = 100;
+    s = 1;
+  } else {
+    if (held.fwd && !held.back) {
+      d = 100;
+    } else if (held.back && !held.fwd) {
+      d = -100;
+    }
+    if (held.left && !held.right) {
+      s = -1;
+    } else if (held.right && !held.left) {
+      s = 1;
+    }
+  }
+
+  drive = d;
+  steer = s;
+}
+
+function payload() {
+  return JSON.stringify({
+    drive,
+    steer,
+    max_duty: maxDutyPct,
+    max_steer: maxSteerPct
+  });
+}
+
+function postDrive(body) {
+  return fetch('/api/drive', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body,
+    cache: 'no-store'
+  });
+}
+
+function sendCommand(force) {
+  computeCommand();
+  const body = payload();
+  const now = Date.now();
+  const changed = body !== lastSent;
+  const keepaliveDue = anyHeld() && (now - lastSendAt) >= HOLD_KEEPALIVE_MS;
+
+  if (!force && !changed && !keepaliveDue) {
+    return;
+  }
+
+  if (inflight) {
+    queued = true;
+    return;
+  }
+
+  inflight = true;
+  postDrive(body)
+    .then((r) => {
+      if (!r.ok) {
+        throw new Error('bad status');
+      }
+      lastSent = body;
+      lastSendAt = Date.now();
+      setStatus('Connected', true);
+    })
+    .catch(() => setStatus('Disconnected', false))
+    .finally(() => {
+      inflight = false;
+      if (queued) {
+        queued = false;
+        sendCommand(true);
+      }
+    });
+}
+
+function clearHoldTimer() {
+  if (holdTimer) {
+    clearInterval(holdTimer);
+    holdTimer = null;
+  }
+}
+
+function releaseAll() {
+  Object.keys(held).forEach((k) => { held[k] = false; });
+  document.querySelectorAll('.btn.pressed').forEach((b) => b.classList.remove('pressed'));
+  syncOutput();
+}
+
+function syncOutput() {
+  if (anyHeld()) {
+    sendCommand(true);
+    if (!holdTimer) {
+      holdTimer = setInterval(() => sendCommand(false), HOLD_KEEPALIVE_MS);
+    }
+  } else {
+    clearHoldTimer();
+    drive = 0;
+    steer = 0;
+    if (lastSent !== payload()) {
+      sendCommand(true);
+    }
+  }
+}
+
+function bindHold(btn, key) {
+  const down = (e) => {
+    e.preventDefault();
+    btn.setPointerCapture(e.pointerId);
+    held[key] = true;
+    btn.classList.add('pressed');
+    syncOutput();
+  };
+  const up = () => {
+    held[key] = false;
+    btn.classList.remove('pressed');
+    syncOutput();
+  };
+  btn.addEventListener('pointerdown', down);
+  btn.addEventListener('pointerup', up);
+  btn.addEventListener('pointercancel', up);
+  btn.addEventListener('pointerlostcapture', up);
+}
+
+bindHold(document.getElementById('fwd'), 'fwd');
+bindHold(document.getElementById('back'), 'back');
+bindHold(document.getElementById('left'), 'left');
+bindHold(document.getElementById('right'), 'right');
+bindHold(document.getElementById('driftLeft'), 'driftLeft');
+bindHold(document.getElementById('driftRight'), 'driftRight');
+
+maxDuty.oninput = () => {
+  maxDutyPct = +maxDuty.value;
+  maxDutyVal.textContent = maxDutyPct + '%';
+  if (anyHeld()) {
+    sendCommand(true);
+  }
+};
+
+maxSteer.oninput = () => {
+  maxSteerPct = +maxSteer.value;
+  maxSteerVal.textContent = maxSteerPct + '%';
+  if (anyHeld()) {
+    sendCommand(true);
+  }
+};
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    releaseAll();
+  }
+});
+
+fetch('/api/status')
+  .then((r) => setStatus(r.ok ? 'Connected' : 'Error', r.ok))
+  .catch(() => setStatus('Disconnected', false));
+</script>
+</body>
+</html>
